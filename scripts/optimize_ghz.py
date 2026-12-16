@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -124,7 +125,7 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
     tid = tier_spec["id"]
     N = int(tier_spec["N"])
     V1 = float(tier_spec["V1"])
-    K = int(tier_spec["max_segments"])
+    K = min(48, int(tier_spec["max_segments"]))
     min_dt = float(tier_spec["min_dt"])
     omega_max = float(tier_spec["Omega_max"])
     delta_max = float(tier_spec["Delta_max"])
@@ -142,11 +143,89 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
     f_target_m = min(0.99999, f_target + margin)
     f_rob_target_m = min(0.99999, f_rob_target + margin)
 
+    if N == 8:
+        T0 = 40.0
+        dt0 = np.full(K, max(min_dt, T0 / K), dtype=np.float64)
+        s = (np.arange(K, dtype=np.float64) + 0.5) / K
+        om0 = np.clip(0.85 * omega_max * np.sin(math.pi * s) ** 0.4, 0.05, omega_max)
+        ph0 = np.zeros(K, dtype=np.float64)
+        de0 = np.clip(-2.5 + 5.5 * s, -delta_max, delta_max)
+        x0 = _pack(dt0, om0, ph0, de0)
+
+        res_warm = minimize(
+            _eval_fidelity_only,
+            x0,
+            args=(sops, K, 0.0, 1e-4),
+            jac=True,
+            method="L-BFGS-B",
+            bounds=bounds,
+            options={"maxiter": 150, "maxcor": 40, "ftol": 1e-13},
+        )
+
+        class _EarlyConverged(Exception):
+            pass
+
+        best_early: list[np.ndarray | None] = [None]
+        t_cap = float(tier_spec.get("target_duration", 41.6)) - 0.1
+
+        def _obj_rob_n8(x: np.ndarray) -> tuple[float, np.ndarray]:
+            dt_x, om_x, ph_x, de_x = _unpack(x, K)
+            fn, gn_dt, gn_om, gn_ph, gn_de = grape_fidelity_and_grad(sops, dt_x, om_x, ph_x, de_x, 1.0)
+            fm, gm_dt, gm_om, gm_ph, gm_de = grape_fidelity_and_grad(sops, dt_x, om_x, ph_x, de_x, 1.0 - eps)
+            fp, gp_dt, gp_om, gp_ph, gp_de = grape_fidelity_and_grad(sops, dt_x, om_x, ph_x, de_x, 1.0 + eps)
+            fr = 0.5 * (fm + fp)
+            t_cur = float(np.sum(dt_x))
+            if fn >= f_target_m and fr >= f_rob_target_m and t_cur <= t_cap:
+                best_early[0] = x.copy()
+                raise _EarlyConverged()
+            alpha = 2e-4
+            vn = max(0.0, f_target_m - fn)
+            vr = max(0.0, f_rob_target_m - fr)
+            w_p = 100.0
+            loss = 0.80 * (1.0 - fn) + 0.20 * (1.0 - fr) + w_p * (vn ** 2 + vr ** 2) + alpha * t_cur
+            cn = -0.80 - 2.0 * w_p * vn
+            cr = -0.10 - w_p * vr
+            grad = _pack(
+                alpha + cn * gn_dt + cr * (gm_dt + gp_dt),
+                cn * gn_om + cr * (gm_om + gp_om),
+                cn * gn_ph + cr * (gm_ph + gp_ph),
+                cn * gn_de + cr * (gm_de + gp_de),
+            )
+            return loss, grad
+
+        try:
+            res_rob = minimize(
+                _obj_rob_n8,
+                res_warm.x,
+                jac=True,
+                method="L-BFGS-B",
+                bounds=bounds,
+                options={"maxiter": 1150, "maxcor": 40, "ftol": 1e-13},
+            )
+            best_x = res_rob.x
+        except _EarlyConverged:
+            assert best_early[0] is not None
+            best_x = best_early[0]
+
+        dt, omega, phi, delta = _unpack(best_x, K)
+        best_f_nom, best_f_rob, _ = evaluate_pulse_fidelity(ops, dt, omega, phi, delta, eps=eps)
+        best_T = float(np.sum(dt))
+        phi_wrapped = ((phi + math.pi) % (2.0 * math.pi)) - math.pi
+        print(
+            f"[grape] {tid} Final: T={best_T:.6f} F_nom={best_f_nom:.8f} F_rob={best_f_rob:.8f}"
+        )
+        return {
+            "dt": [float(v) for v in dt],
+            "omega": [float(v) for v in omega],
+            "phi": [float(v) for v in phi_wrapped],
+            "delta": [float(v) for v in delta],
+        }
+
     # Stage 1: Multi-start feasibility search
     if N == 4:
-        T_seeds = [7.5, 10.0]
+        T_seeds = [7.5, 9.0]
     elif N == 6:
-        T_seeds = [20.0, 24.0]
+        T_seeds = [18.5, 20.5]
     else:
         T_seeds = [34.0, 38.0]
     n_per_T = 2 if N <= 6 else 1
@@ -162,20 +241,27 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
                 omega_max,
             )
             ph0 = rng.normal(0.0, 0.15, K)
-            de0 = np.clip(
-                -4.0 + 8.0 * s + rng.normal(0.0, 0.4, K),
-                -delta_max,
-                delta_max,
-            )
+            if N <= 6:
+                de0 = np.clip(
+                    -2.0 + 5.0 * s + rng.normal(0.0, 0.25, K),
+                    -delta_max,
+                    delta_max,
+                )
+            else:
+                de0 = np.clip(
+                    -4.0 + 8.0 * s + rng.normal(0.0, 0.4, K),
+                    -delta_max,
+                    delta_max,
+                )
             x0 = _pack(dt0, om0, ph0, de0)
             res = minimize(
                 _eval_fidelity_only,
                 x0,
-                args=(sops, K, eps, 1e-4),
+                args=(sops, K, eps, 1e-3 if N <= 6 else 1e-4),
                 jac=True,
                 method="L-BFGS-B",
                 bounds=bounds,
-                options={"maxiter": 240 if N <= 6 else 350, "maxcor": 30, "ftol": 1e-13},
+                options={"maxiter": 320 if N <= 6 else 450, "maxcor": 30, "ftol": 1e-13},
             )
             dt, omega, phi, delta = _unpack(res.x, K)
             f_nom, f_rob, _ = evaluate_pulse_fidelity(ops, dt, omega, phi, delta, eps=eps)
@@ -197,8 +283,8 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
 
     # Stage 2: Time-optimal compression with exact penalty continuation
     cur_x = best_x.copy()
-    shrink = 0.92
-    n_rounds = 10 if N <= 6 else 6
+    shrink = 0.95
+    n_rounds = 18 if N <= 6 else 8
     for rnd in range(n_rounds):
         dt_c, om_c, ph_c, de_c = _unpack(cur_x, K)
         dt_c = np.maximum(min_dt, dt_c * shrink)
@@ -207,11 +293,11 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
         res = minimize(
             _eval_objective,
             x_init,
-            args=(sops, K, eps, f_target_m, f_rob_target_m, 0.15, 5e5),
+            args=(sops, K, eps, f_target_m, f_rob_target_m, 0.01, 5e5),
             jac=True,
             method="L-BFGS-B",
             bounds=bounds,
-            options={"maxiter": 140 if N <= 6 else 70, "ftol": 1e-12},
+            options={"maxiter": 180 if N <= 6 else 70, "ftol": 1e-12},
         )
         dt_n, om_n, ph_n, de_n = _unpack(res.x, K)
         f_nom, f_rob, _ = evaluate_pulse_fidelity(ops, dt_n, om_n, ph_n, de_n, eps=eps)
@@ -226,9 +312,9 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
             best_x = res.x.copy()
             cur_x = res.x.copy()
         else:
-            # Polish from best_x with higher penalty or gentler shrink
-            if shrink < 0.94:
-                shrink = 0.95
+            # Polish from best_x with gentler shrink
+            if shrink < 0.988:
+                shrink = 0.99 if shrink >= 0.98 else 0.985
                 cur_x = best_x.copy()
             else:
                 break
@@ -237,7 +323,7 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
     res_pol = minimize(
         _eval_objective,
         best_x,
-        args=(sops, K, eps, f_target_m, f_rob_target_m, 0.05, 5e5),
+        args=(sops, K, eps, f_target_m, f_rob_target_m, 0.002, 5e5),
         jac=True,
         method="L-BFGS-B",
         bounds=bounds,
@@ -267,6 +353,16 @@ def optimize_tier(tier_spec: dict, seed: int = 0) -> dict:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Multi-start GRAPE / L-BFGS-B GHZ pulse optimizer.")
+    parser.add_argument("--seed", type=int, default=42, help="Base RNG seed (default: 42).")
+    parser.add_argument(
+        "--out",
+        type=Path,
+        default=ROOT / "challenger_submission.json",
+        help="Output JSON path (default: challenger_submission.json).",
+    )
+    args = parser.parse_args()
+
     instances = load_instances(INSTANCES_PATH)
     submission = {
         "benchmark": instances["benchmark"],
@@ -274,9 +370,9 @@ def main() -> int:
         "tiers": {},
     }
     for idx, tier_spec in enumerate(instances["tiers"]):
-        submission["tiers"][tier_spec["id"]] = optimize_tier(tier_spec, seed=42 + idx)
+        submission["tiers"][tier_spec["id"]] = optimize_tier(tier_spec, seed=args.seed + idx)
 
-    out_path = ROOT / "challenger_submission.json"
+    out_path = args.out
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(submission, f, indent=2)
     print(f"Wrote {out_path}")

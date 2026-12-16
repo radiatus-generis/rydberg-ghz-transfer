@@ -210,78 +210,75 @@ def grape_fidelity_and_grad(
     """
     K = len(dt)
     dim = ops.dim
+    dt_arr = np.asarray(dt, dtype=np.float64)
+    om_arr = np.asarray(omega, dtype=np.float64)
+    ph_arr = np.asarray(phi, dtype=np.float64)
+    de_arr = np.asarray(delta, dtype=np.float64)
 
-    # Storage for forward pass eigendecompositions and states
-    evals_list = []
-    evecs_list = []
-    U_list = []
+    # Batched Hamiltonian construction and eigendecomposition
+    e_iphi = np.exp(1j * ph_arr)
+    c_plus = 0.5 * (omega_scale * om_arr) * e_iphi
+    H_batch = (
+        c_plus[:, None, None] * ops.A_plus[None, :, :]
+        + np.conj(c_plus)[:, None, None] * ops.A_minus[None, :, :]
+    )
+    diag_batch = de_arr[:, None] * ops.H_det_diag[None, :] + ops.H_int_diag[None, :]
+    idx = np.arange(dim)
+    H_batch[:, idx, idx] += diag_batch
+
+    evals, evecs = np.linalg.eigh(H_batch)
+    phases = np.exp(-1j * dt_arr[:, None] * evals)
+    evecs_dag = np.conj(np.swapaxes(evecs, 1, 2))
+    U_batch = (evecs * phases[:, None, :]) @ evecs_dag
+
+    # Forward pass for states psi_fwd[k]
     psi_fwd = np.empty((K + 1, dim), dtype=np.complex128)
     psi_fwd[0] = ops.psi0
-
     for k in range(K):
-        om_eff = float(omega_scale * omega[k])
-        H_k = ops.build_hamiltonian(om_eff, float(phi[k]), float(delta[k]))
-        evals, evecs = np.linalg.eigh(H_k)
-        phases = np.exp(-1j * float(dt[k]) * evals)
-        U_k = (evecs * phases) @ evecs.conj().T
-
-        evals_list.append(evals)
-        evecs_list.append(evecs)
-        U_list.append(U_k)
-        psi_fwd[k + 1] = U_k @ psi_fwd[k]
+        psi_fwd[k + 1] = U_batch[k] @ psi_fwd[k]
 
     overlap = np.vdot(ops.psi_ghz, psi_fwd[K])
     F = float(np.real(overlap * np.conj(overlap)))
-
-    grad_dt = np.zeros(K, dtype=np.float64)
-    grad_omega = np.zeros(K, dtype=np.float64)
-    grad_phi = np.zeros(K, dtype=np.float64)
-    grad_delta = np.zeros(K, dtype=np.float64)
-
-    # Backward pass for adjoint state chi_k = U_{k+1}^dag ... U_K^dag |GHZ>
-    chi = ops.psi_ghz.copy()
     conj_overlap = np.conj(overlap)
 
+    # Backward pass for adjoint states chi_bwd[k] = U_{k+1}^dag ... U_K^dag |GHZ>
+    chi_bwd = np.empty((K, dim), dtype=np.complex128)
+    chi = ops.psi_ghz.copy()
     for k in range(K - 1, -1, -1):
-        dt_k = float(dt[k])
-        om_eff = float(omega_scale * omega[k])
-        phi_k = float(phi[k])
-        evals = evals_list[k]
-        evecs = evecs_list[k]
-        psi_prev = psi_fwd[k]
+        chi_bwd[k] = chi
+        chi = U_batch[k].conj().T @ chi
 
-        # Transform states into eigenbasis of H_k
-        psi_tilde = evecs.conj().T @ psi_prev
-        chi_tilde = evecs.conj().T @ chi
+    # Transform states into eigenbasis of each H_k
+    psi_tilde = np.einsum("kij,kj->ki", evecs_dag, psi_fwd[:-1])
+    chi_tilde = np.einsum("kij,kj->ki", evecs_dag, chi_bwd)
 
-        # Gradient wrt dt_k: dU_k/dt_k = -i U_k H_k
-        phases = np.exp(-1j * dt_k * evals)
-        dpsi_dt_tilde = (-1j * evals * phases) * psi_tilde
-        grad_dt[k] = 2.0 * float(np.real(conj_overlap * np.vdot(chi_tilde, dpsi_dt_tilde)))
+    # Gradient wrt dt_k: dU_k/dt_k = -i U_k H_k
+    dpsi_dt_tilde = (-1j * evals * phases) * psi_tilde
+    grad_dt = 2.0 * np.real(conj_overlap * np.sum(np.conj(chi_tilde) * dpsi_dt_tilde, axis=1))
 
-        # Frechet kernel G_{ab} = -i * dt_k * exp(-i*dt_k*(la+lb)/2) * sinc(dt_k*(la-lb)/(2*pi))
-        diff = evals[:, None] - evals[None, :]
-        avg = 0.5 * (evals[:, None] + evals[None, :])
-        # np.sinc(x) = sin(pi*x) / (pi*x)
-        G = (-1j * dt_k) * np.exp(-1j * dt_k * avg) * np.sinc((0.5 * dt_k / np.pi) * diff)
+    # Frechet kernel G_{ab} = -i * dt_k * exp(-i*dt_k*(la+lb)/2) * sinc(dt_k*(la-lb)/(2*pi))
+    diff = evals[:, :, None] - evals[:, None, :]
+    avg = 0.5 * (evals[:, :, None] + evals[:, None, :])
+    G = (
+        (-1j * dt_arr[:, None, None])
+        * np.exp(-1j * dt_arr[:, None, None] * avg)
+        * np.sinc((0.5 * dt_arr[:, None, None] / np.pi) * diff)
+    )
 
-        # Sensitivity matrix in eigenbasis: M_{ab} = chi_tilde_a^* * G_{ab} * psi_tilde_b
-        M = (np.conj(chi_tilde)[:, None] * G) * psi_tilde[None, :]
+    # Sensitivity matrix in eigenbasis and back in computational basis
+    M = (np.conj(chi_tilde)[:, :, None] * G) * psi_tilde[:, None, :]
+    W = (evecs.conj() @ M) @ np.swapaxes(evecs, 1, 2)
 
-        # Transform M back to computational basis: W = V^* M V^T
-        # so that sum_{a,b} M_{ab} (V^dag E_p V)_{ab} = sum_{r,s} W_{rs} (E_p)_{rs}
-        W = (evecs.conj() @ M) @ evecs.T
-
-        # dF/dp = 2 * Re(conj(overlap) * Tr(W^T * dH/dp)) = 2 * Re(conj(overlap) * sum(W * dH/dp))
-        dH_dom = ops.dH_domega(phi_k) * omega_scale
-        dH_dph = ops.dH_dphi(om_eff, phi_k)
-        dH_ddel_diag = ops.dH_ddelta()
-
-        grad_omega[k] = 2.0 * float(np.real(conj_overlap * np.sum(W * dH_dom)))
-        grad_phi[k] = 2.0 * float(np.real(conj_overlap * np.sum(W * dH_dph)))
-        grad_delta[k] = 2.0 * float(np.real(conj_overlap * np.sum(np.diag(W) * dH_ddel_diag)))
-
-        # Propagate adjoint state backward
-        chi = U_list[k].conj().T @ chi
+    w_ap = np.einsum("kij,ij->k", W, ops.A_plus)
+    w_am = np.einsum("kij,ij->k", W, ops.A_minus)
+    grad_omega = 2.0 * np.real(
+        conj_overlap * (0.5 * omega_scale * (e_iphi * w_ap + np.conj(e_iphi) * w_am))
+    )
+    grad_phi = 2.0 * np.real(
+        conj_overlap * (0.5j * (omega_scale * om_arr) * (e_iphi * w_ap - np.conj(e_iphi) * w_am))
+    )
+    grad_delta = 2.0 * np.real(
+        conj_overlap * (np.diagonal(W, axis1=1, axis2=2) @ ops.H_det_diag)
+    )
 
     return F, grad_dt, grad_omega, grad_phi, grad_delta

@@ -149,7 +149,7 @@ class TestRydbergBenchmark(unittest.TestCase):
         self.assertTrue(chal_path.is_file(), "challenger_submission.json missing")
 
         b_pass, b_res, b_total = verify_submission(base_path, INSTANCES_PATH)
-        c_pass, c_res, c_total = verify_submission(chal_path, INSTANCES_PATH)
+        c_pass, c_res, c_total = verify_submission(chal_path, INSTANCES_PATH, enforce_target=True)
 
         self.assertTrue(b_pass, f"Baseline failed: {b_res}")
         self.assertTrue(c_pass, f"Challenger failed: {c_res}")

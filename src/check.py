@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import sys
@@ -35,7 +36,9 @@ def _check_array(name: str, arr: Any, length: int) -> tuple[np.ndarray | None, s
     return vec, None
 
 
-def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
+def verify_tier(
+    tier_spec: dict[str, Any], tier_sub: Any, enforce_target: bool = False
+) -> dict[str, Any]:
     """Verify a single tier's pulse schedule and return a result dict."""
     tier_id = tier_spec["id"]
     if not isinstance(tier_sub, dict):
@@ -105,6 +108,8 @@ def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
     f_nom, f_rob, norm_nom = evaluate_pulse_fidelity(ops, dt, omega, phi, delta, eps=eps)
 
     T_total = float(np.sum(dt))
+    t_target = float(tier_spec["target_duration"]) if "target_duration" in tier_spec else None
+    meets_target = (T_total <= t_target + TOL) if t_target is not None else True
     f_target = float(tier_spec["target_fidelity"])
     f_rob_target = float(tier_spec["min_robust_fidelity"])
 
@@ -112,6 +117,7 @@ def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
         (f_nom >= f_target - TOL)
         and (f_rob >= f_rob_target - TOL)
         and (abs(norm_nom - 1.0) < 1e-10)
+        and (meets_target if enforce_target else True)
     )
     err_msg = None
     if not passed:
@@ -122,6 +128,8 @@ def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
             reasons.append(f"F_rob={f_rob:.8f} < {f_rob_target}")
         if abs(norm_nom - 1.0) >= 1e-10:
             reasons.append(f"norm={norm_nom:.12f}")
+        if enforce_target and t_target is not None and not meets_target:
+            reasons.append(f"T={T_total:.6f} > T_target={t_target:.6f}")
         err_msg = "; ".join(reasons)
 
     return {
@@ -129,6 +137,8 @@ def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
         "N": int(tier_spec["N"]),
         "K": K,
         "T": T_total,
+        "T_target": t_target,
+        "meets_target": meets_target,
         "F_nom": f_nom,
         "F_rob": f_rob,
         "F_target": f_target,
@@ -140,7 +150,9 @@ def verify_tier(tier_spec: dict[str, Any], tier_sub: Any) -> dict[str, Any]:
 
 
 def verify_submission(
-    submission_path: Path, instances_path: Path = INSTANCES_PATH
+    submission_path: Path,
+    instances_path: Path = INSTANCES_PATH,
+    enforce_target: bool = False,
 ) -> tuple[bool, list[dict[str, Any]], float]:
     """Verify a submission JSON file against all benchmark tiers."""
     instances = load_instances(instances_path)
@@ -159,7 +171,7 @@ def verify_submission(
         if tid not in sub["tiers"]:
             res = {"id": tid, "passed": False, "error": "missing tier in submission"}
         else:
-            res = verify_tier(tier_spec, sub["tiers"][tid])
+            res = verify_tier(tier_spec, sub["tiers"][tid], enforce_target=enforce_target)
         results.append(res)
         if not res["passed"]:
             all_passed = False
@@ -170,39 +182,53 @@ def verify_submission(
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = sys.argv[1:] if argv is None else argv
-    if len(args) != 1:
-        print("Usage: python3 -m src.check <submission.json>", file=sys.stderr)
-        return 2
+    parser = argparse.ArgumentParser(description="Verify a rydberg-ghz-transfer-v1 submission.")
+    parser.add_argument("submission", type=Path, help="Path to submission JSON file.")
+    parser.add_argument(
+        "--target",
+        action="store_true",
+        help="Also enforce T <= target_duration (T_target) on every tier.",
+    )
+    ns = parser.parse_args(argv)
 
-    sub_path = Path(args[0])
+    sub_path = ns.submission
     if not sub_path.is_file():
         print(f"Error: file not found: {sub_path}", file=sys.stderr)
         return 2
 
     try:
-        all_passed, results, total_T = verify_submission(sub_path)
+        all_passed, results, total_T = verify_submission(sub_path, enforce_target=ns.target)
     except Exception as exc:
         print(f"Error verifying {sub_path}: {exc}", file=sys.stderr)
         return 2
 
     print(f"=== rydberg-ghz-transfer-v1 Verification: {sub_path.name} ===")
-    print(f"{'Tier':<22} {'K':>3} {'T':>10} {'F_nom':>12} {'F_rob':>12} {'Status':>8}")
-    print("-" * 73)
+    print(f"{'Tier':<22} {'K':>3} {'T':>10} {'T_target':>10} {'F_nom':>12} {'F_rob':>12} {'Status':>8}")
+    print("-" * 84)
+    total_target = 0.0
+    has_targets = True
     for r in results:
         if "T" in r:
             status = "PASS" if r["passed"] else "FAIL"
+            t_tgt = r.get("T_target")
+            if t_tgt is not None:
+                t_tgt_str = f"{t_tgt:>10.2f}"
+                total_target += float(t_tgt)
+            else:
+                t_tgt_str = f"{'-':>10}"
+                has_targets = False
             print(
-                f"{r['id']:<22} {r['K']:>3d} {r['T']:>10.6f} "
+                f"{r['id']:<22} {r['K']:>3d} {r['T']:>10.6f} {t_tgt_str} "
                 f"{r['F_nom']:>12.8f} {r['F_rob']:>12.8f} {status:>8}"
             )
             if r["error"]:
                 print(f"  -> {r['error']}")
         else:
-            print(f"{r['id']:<22} {'-':>3} {'-':>10} {'-':>12} {'-':>12} {'FAIL':>8}")
+            print(f"{r['id']:<22} {'-':>3} {'-':>10} {'-':>10} {'-':>12} {'-':>12} {'FAIL':>8}")
             print(f"  -> {r['error']}")
-    print("-" * 73)
-    print(f"Overall T_sum = {total_T:.6f} | Result: {'PASS' if all_passed else 'FAIL'}")
+    print("-" * 84)
+    target_note = f" (T_target_sum = {total_target:.2f})" if has_targets else ""
+    print(f"Overall T_sum = {total_T:.6f}{target_note} | Result: {'PASS' if all_passed else 'FAIL'}")
     return 0 if all_passed else 1
 
 

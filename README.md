@@ -17,11 +17,17 @@ $$\mathcal{F}_{\text{rob}} = \frac{1}{2}\left[\mathcal{F}((1-\epsilon)\Omega) + 
 
 ## Benchmark Tiers (`instances.json`)
 
-| Tier | $N$ | $V_1$ | $\Delta_{\max}$ | $K_{\max}$ | $\Delta t_{\min}$ | $\mathcal{F}_{\text{target}}$ | $\epsilon$ | $\mathcal{F}_{\text{rob,min}}$ |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `tier1_ghz4_ideal` | 4 | 20.0 | 5.0 | 24 | 0.02 | 0.9999 | 0.00 | 0.9999 |
-| `tier2_ghz6_blockade` | 6 | 15.0 | 5.0 | 36 | 0.02 | 0.9995 | 0.00 | 0.9995 |
-| `tier3_ghz8_robust` | 8 | 12.0 | 6.0 | 48 | 0.02 | 0.9990 | 0.02 | 0.9950 |
+| Tier | $N$ | $V_1$ | $\Delta_{\max}$ | $K_{\max}$ | $\Delta t_{\min}$ | $T_{\text{target}}$ | $\mathcal{F}_{\text{target}}$ | $\epsilon$ | $\mathcal{F}_{\text{rob,min}}$ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `tier1_ghz4_ideal` | 4 | 20.0 | 5.0 | 24 | 0.02 | 10.80 | 0.9999 | 0.00 | 0.9999 |
+| `tier2_ghz6_blockade` | 6 | 15.0 | 5.0 | 36 | 0.02 | 19.20 | 0.9995 | 0.00 | 0.9995 |
+| `tier3_ghz8_robust` | 8 | 12.0 | 6.0 | 64 | 0.02 | 41.60 | 0.9990 | 0.02 | 0.9950 |
+
+The explicit per-tier target durations $T_{\text{target}}$ (`10.80`, `19.20`, `41.60`; $T_{\text{target,sum}} = 71.60$) are set 20% below the converged smooth reference baseline (`13.50`, `24.00`, `52.00`; $T_{\text{sum}} = 89.50$), excluding trivial `0.9999 * dt` rescalings.
+
+## Open Question
+
+Minimize total pulse duration $T = \sum_{k=1}^K \Delta t_k$ per tier (and overall $T_{\text{sum}}$) subject to all control bounds ($\Delta t_k \ge \Delta t_{\min}$, $0 \le \Omega_k \le \Omega_{\max}$, $-\pi \le \varphi_k \le \pi$, $|\Delta_k| \le \Delta_{\max}$, $1 \le K \le K_{\max}$) and each tier's nominal and robust fidelity thresholds ($\mathcal{F}_{\text{nom}} \ge \mathcal{F}_{\text{target}}$ and $\mathcal{F}_{\text{rob}} \ge \mathcal{F}_{\text{rob,min}}$), achieving $T \le T_{\text{target}}$ per tier and improving upon the current challenger (`T_sum = 67.463151`).
 
 ## Repository Layout
 
@@ -37,10 +43,14 @@ $$\mathcal{F}_{\text{rob}} = \frac{1}{2}\left[\mathcal{F}((1-\epsilon)\Omega) + 
 ## Usage
 
 ```bash
-# Verify a submission
+# Verify a submission (use --target to also enforce T <= T_target)
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m src.check baselines_submission.json
-OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m src.check challenger_submission.json
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m src.check --target challenger_submission.json
 
 # Run unit tests
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python3 -m unittest discover -s tests -v
 ```
+
+## Tools Used
+
+Gemini 4 Hydrogen (Medium) via Google Antigravity CLI (`agy`) and Python (NumPy, SciPy).

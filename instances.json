@@ -14,6 +14,7 @@
       "Delta_max": 5.0,
       "max_segments": 24,
       "min_dt": 0.02,
+      "target_duration": 10.8,
       "target_fidelity": 0.9999,
       "robust_eps": 0.0,
       "min_robust_fidelity": 0.9999
@@ -26,6 +27,7 @@
       "Delta_max": 5.0,
       "max_segments": 36,
       "min_dt": 0.02,
+      "target_duration": 19.2,
       "target_fidelity": 0.9995,
       "robust_eps": 0.0,
       "min_robust_fidelity": 0.9995
@@ -36,8 +38,9 @@
       "V1": 12.0,
       "Omega_max": 1.0,
       "Delta_max": 6.0,
-      "max_segments": 48,
+      "max_segments": 64,
       "min_dt": 0.02,
+      "target_duration": 41.6,
       "target_fidelity": 0.999,
       "robust_eps": 0.02,
       "min_robust_fidelity": 0.995
